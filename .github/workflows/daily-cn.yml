@@ -1,0 +1,110 @@
+name: 国内热点日报
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '33 23 * * *'  # 07:33 Asia/Shanghai
+  push:
+    branches: [master]
+    paths: ['.github/workflows/daily-cn.yml']
+
+permissions:
+  contents: read
+concurrency:
+  group: daily-cn
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    if: github.repository == 'xBroWang/TrendRadar' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Collect public sources and write the Actions summary
+        run: |
+          uv run --frozen --no-dev python - <<'PYTHON'
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+          from urllib.parse import quote, urlsplit
+          import html, os, re
+          from itertools import zip_longest
+
+          now = datetime.now(timezone.utc)
+          beijing = now.astimezone(timezone(timedelta(hours=8)))
+
+          import sqlite3, subprocess, sys, tempfile, yaml
+
+          # Start with a fresh database. The repository also includes historical snapshots.
+          cfg = yaml.safe_load(Path("config/config.yaml").read_text(encoding="utf-8"))
+          for key in ("notification", "rss", "web_search", "ai_analysis", "ai_translation", "schedule"):
+              cfg[key]["enabled"] = False
+          cfg["filter"]["method"] = "keyword"
+          cfg["storage"]["backend"] = "local"
+          cfg["storage"]["formats"]["sqlite"] = True
+          groups = {}
+          preferred = ["weibo", "bilibili-hot-search", "douyin", "zhihu"]
+          sources = {s["id"]: s["name"] for s in cfg["platforms"]["sources"]}
+          with tempfile.TemporaryDirectory() as tmp:
+              cfg["storage"]["local"]["data_dir"] = tmp
+              config = Path("config/daily-runtime.yaml")
+              config.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+              env = dict(os.environ, CONFIG_PATH=str(config), STORAGE_BACKEND="local",
+                         AI_ANALYSIS_ENABLED="false", AI_TRANSLATION_ENABLED="false")
+              subprocess.run([sys.executable, "-m", "trendradar"], env=env, check=True)
+              for key in dict.fromkeys(preferred + list(sources)):
+                  if key in sources:
+                      groups[key] = []
+              for db in sorted((Path(tmp) / "news").glob("*.db")):
+                  with sqlite3.connect(db) as conn:
+                      for key, rank, title, url in conn.execute(
+                          "SELECT platform_id, rank, title, COALESCE(NULLIF(url, ''), mobile_url) "
+                          "FROM news_items WHERE rank > 0 ORDER BY rank, id"
+                      ):
+                          if key in groups:
+                              groups[key].append((f"{sources[key]} #{rank}", title, url or ""))
+          problems = [sources[k] for k,v in groups.items() if not v]
+          heading = "国内热点日报"
+          stats = f"本次采集覆盖 {len(groups)-len(problems)}/{len(groups)} 个热榜，共 {sum(map(len, groups.values()))} 条。按平台轮选，保留榜内排名。"
+
+          # Treat feed data as text. Only link to ordinary public HTTP(S) source URLs.
+          def make_link(label, url):
+              try:
+                  parts = urlsplit(url)
+                  if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
+                      return ""
+              except ValueError:
+                  return ""
+              label = html.escape(" ".join(label.split())[:180])
+              label = re.sub(r"([\\\[\]`*_~|])", r"\\\1", label)
+              safe_url = quote(url, safe=":/%?&=+#,;~-")
+              return f"[{label}]({safe_url})" if label and len(safe_url) <= 2048 else ""
+
+          # Round-robin keeps a high-volume source from taking every slot.
+          rows, seen = [], set()
+          for batch in zip_longest(*groups.values()):
+              for entry in batch:
+                  if not entry or len(rows) >= 20:
+                      continue
+                  source, title, url = entry
+                  key = "".join(title.casefold().split())
+                  link = make_link(title, url)
+                  if link and key not in seen and url not in seen:
+                      seen.update([key, url])
+                      rows.append(f"{len(rows)+1}. **{source}** · {link}")
+          summary = [f"## {heading} · {beijing:%Y-%m-%d %H:%M} 北京时间", "", stats, ""]
+          if problems:
+              summary.extend(["⚠️ 部分信源未返回完整数据 · " + "、".join(problems), ""])
+              print("::warning::Some sources were unavailable. See the run summary.")
+          summary.extend(rows or ["没有可用的新条目，请检查采集日志。"])
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(summary) + "\n", encoding="utf-8")
+          print(f"Selected {len(rows)} links for the Actions summary.")
+          if not rows:
+              raise SystemExit("No valid source links in this run")
+          PYTHON
